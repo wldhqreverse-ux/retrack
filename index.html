@@ -20,6 +20,19 @@
   #app { position: fixed; top: 0; left: 0; width: 100%; height: 100%; border: 0; display: block; touch-action: pan-x pan-y; }
   #fb { display: none; position: fixed; left: 0; right: 0; bottom: 16px; text-align: center; font: 14px system-ui, sans-serif; }
   #fb a { color: #1E4284; }
+  /* Pengimbas kamera langsung (dibuka bila app minta) */
+  #scan { position: fixed; inset: 0; z-index: 10; background: #000; display: none; font: 15px system-ui, -apple-system, sans-serif; color: #fff; }
+  #scan.on { display: block; }
+  #scan video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #scan .win { position: absolute; left: 8%; right: 8%; top: 32%; height: 22%; border: 3px solid #fff; border-radius: 16px; box-shadow: 0 0 0 9999px rgba(0, 0, 0, .5); }
+  #scan .win::after { content: ""; position: absolute; left: 6%; right: 6%; top: 50%; height: 2px; background: #F05A27; box-shadow: 0 0 8px #F05A27; animation: sl 1.6s ease-in-out infinite alternate; }
+  @keyframes sl { from { transform: translateY(-38px); } to { transform: translateY(38px); } }
+  #scan .msg { position: absolute; z-index: 2; left: 0; right: 0; top: calc(32% - 56px); text-align: center; font-weight: 600; padding: 0 20px; text-shadow: 0 1px 3px rgba(0, 0, 0, .6); }
+  #scan .bar { position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; padding: 18px 20px calc(22px + env(safe-area-inset-bottom)); display: flex; gap: 12px; justify-content: center; }
+  #scan button { font: 600 16px system-ui, -apple-system, sans-serif; border-radius: 999px; padding: 14px 26px; border: 0; cursor: pointer; }
+  #sClose { background: #fff; color: #1E4284; }
+  #sTorch { background: rgba(255, 255, 255, .18); color: #fff; display: none; }
+  #sTorch.has { display: inline-block; }
 </style>
 </head>
 <body>
@@ -28,6 +41,12 @@
   src="https://script.google.com/macros/s/AKfycbyyDf-6tWFTAJCLupVTYj4EzGrt3QSvQNcfuxbR7Q6dTnJs60tV4JyGHoHCZ1kELlVbvg/exec"
   allow="camera; clipboard-read; clipboard-write; fullscreen"></iframe>
 <div id="fb">ReTrack tak terbuka? <a href="https://script.google.com/macros/s/AKfycbyyDf-6tWFTAJCLupVTYj4EzGrt3QSvQNcfuxbR7Q6dTnJs60tV4JyGHoHCZ1kELlVbvg/exec">Buka terus</a></div>
+<div id="scan" role="dialog" aria-label="Scan barcode">
+  <video id="sVid" playsinline muted autoplay></video>
+  <div class="msg" id="sMsg"></div>
+  <div class="win"></div>
+  <div class="bar"><button id="sTorch" type="button"></button><button id="sClose" type="button"></button></div>
+</div>
 <script>
   // Kunci zoom pada telefon (iOS Safari abaikan user-scalable=no).
   ['gesturestart', 'gesturechange', 'gestureend'].forEach(function (t) { document.addEventListener(t, function (e) { e.preventDefault(); }, { passive: false }); });
@@ -36,6 +55,105 @@
   var ok = false;
   document.getElementById('app').addEventListener('load', function () { ok = true; });
   setTimeout(function () { if (!ok) document.getElementById('fb').style.display = 'block'; }, 20000);
+
+  /* ---------- Scan kamera langsung ----------
+   * Apps Script tidak benarkan kamera dalam app (iframe Google tiada allow="camera"), jadi page ini yang buka kamera.
+   * App hantar {rt:'scan', id}; page ini balas {rt:'scanResult', id, code | cancel | error}. Hanya diterima dari iframe Apps Script. */
+  var APP_ORIGIN = /^https:\/\/n-[a-z0-9-]+-script\.googleusercontent\.com$/;
+  var ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+  var ZXING_SRI = 'sha384-BzBxP10ZE72aitqj5UMmUsbKFliP/DZqA8Wq+BNNhlIJDGoEd1tpkMYXOg9+n6sB';
+  var FORMATS = ['code_128', 'code_39', 'code_93', 'codabar', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'itf', 'qr_code', 'data_matrix', 'pdf417'];
+  var SC = { src: null, origin: '', id: 0, stream: null, timer: 0, det: null, zx: null, en: false, torch: false, busy: false };
+  var $ = function (id) { return document.getElementById(id); };
+  var hasCam = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+
+  window.addEventListener('message', function (e) {
+    if (!APP_ORIGIN.test(e.origin) || !e.source) return;
+    var d = e.data || {};
+    if (d.rt === 'hello') e.source.postMessage({ rt: 'launcher', live: hasCam }, e.origin);
+    else if (d.rt === 'scan') scanOpen(e.source, e.origin, d.id, d.lang === 'en');
+  });
+
+  function L(bm, en) { return SC.en ? en : bm; }
+  function loadZx() {
+    if (window.ZXing) return Promise.resolve(window.ZXing);
+    if (!SC.zx) SC.zx = new Promise(function (res, rej) {
+      var s = document.createElement('script'); s.src = ZXING_URL; s.integrity = ZXING_SRI; s.crossOrigin = 'anonymous';
+      s.onload = function () { res(window.ZXing); }; s.onerror = function () { SC.zx = null; rej(new Error('lib')); };
+      document.head.appendChild(s);
+    });
+    return SC.zx;
+  }
+  function makeDetector() {
+    if (window.BarcodeDetector) {
+      return BarcodeDetector.getSupportedFormats().then(function (sup) {
+        var f = FORMATS.filter(function (x) { return sup.indexOf(x) >= 0; });
+        if (!f.length) throw new Error('none');
+        var det = new BarcodeDetector({ formats: f });
+        return function (video) { return det.detect(video).then(function (r) { return r && r[0] ? r[0].rawValue : ''; }); };
+      }).catch(function () { return zxDetector(); });
+    }
+    return zxDetector();
+  }
+  function zxDetector() {
+    return loadZx().then(function (ZX) {
+      var rd = new ZX.MultiFormatReader(), cv = document.createElement('canvas'), n = 0;
+      rd.setHints(new Map());
+      // Pembaca 1D sensitif pada skala: setiap bingkai guna kawasan/saiz berbeza secara bergilir.
+      var MODES = [[0.84, 0.4, 800], [0.84, 0.4, 560], [1, 1, 960], [0.84, 0.4, 1100], [1, 1, 640]];
+      return function (video) {
+        var vw = video.videoWidth, vh = video.videoHeight;
+        if (!vw || !vh) return Promise.resolve('');
+        var m = MODES[n++ % MODES.length], sw = vw * m[0], sh = vh * m[1], sx = (vw - sw) / 2, sy = (vh - sh) / 2;
+        var k = Math.min(1, m[2] / sw); cv.width = Math.round(sw * k); cv.height = Math.round(sh * k);
+        cv.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, cv.width, cv.height);
+        try { return Promise.resolve(rd.decode(new ZX.BinaryBitmap(new ZX.HybridBinarizer(new ZX.HTMLCanvasElementLuminanceSource(cv)))).getText()); }
+        catch (err) { return Promise.resolve(''); }
+      };
+    });
+  }
+  function scanOpen(src, origin, id, en) {
+    if (SC.src) scanReply({ cancel: true });
+    SC.src = src; SC.origin = origin; SC.id = id; SC.en = en; SC.torch = false;
+    $('sMsg').textContent = L('Halakan kamera pada barcode', 'Point the camera at the barcode');
+    $('sClose').textContent = L('Batal', 'Cancel'); $('sTorch').textContent = L('Lampu', 'Light'); $('sTorch').className = '';
+    $('scan').className = 'on';
+    if (!hasCam) return scanReply({ error: 'nocam' });
+    navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } })
+      .then(function (st) {
+        if (!SC.src) { st.getTracks().forEach(function (t) { t.stop(); }); return; }
+        SC.stream = st; var v = $('sVid'); v.srcObject = st;
+        var tr = st.getVideoTracks()[0], cap = tr && tr.getCapabilities ? tr.getCapabilities() : {};
+        if (cap.torch) $('sTorch').className = 'has';
+        return Promise.resolve(v.play()).then(makeDetector).then(function (det) { SC.det = det; tick(); });
+      })
+      .catch(function (err) { scanReply({ error: err && (err.name === 'NotAllowedError' || err.name === 'SecurityError') ? 'denied' : 'nocam' }); });
+  }
+  function tick() {
+    if (!SC.src || !SC.det) return;
+    if (SC.busy) { SC.timer = setTimeout(tick, 60); return; }
+    SC.busy = true;
+    SC.det($('sVid')).then(function (code) {
+      SC.busy = false;
+      code = String(code || '').trim();
+      if (code) { try { if (navigator.vibrate) navigator.vibrate(80); } catch (e) {} scanReply({ code: code }); }
+      else SC.timer = setTimeout(tick, 120);
+    }, function () { SC.busy = false; SC.timer = setTimeout(tick, 250); });
+  }
+  function scanReply(o) {
+    var src = SC.src, origin = SC.origin, id = SC.id;
+    clearTimeout(SC.timer); SC.det = null; SC.src = null; SC.busy = false;
+    if (SC.stream) { SC.stream.getTracks().forEach(function (t) { t.stop(); }); SC.stream = null; }
+    $('sVid').srcObject = null; $('scan').className = '';
+    o.rt = 'scanResult'; o.id = id;
+    if (src) try { src.postMessage(o, origin); } catch (e) {}
+  }
+  $('sClose').onclick = function () { scanReply({ cancel: true }); };
+  $('sTorch').onclick = function () {
+    var tr = SC.stream && SC.stream.getVideoTracks()[0]; if (!tr) return;
+    SC.torch = !SC.torch; tr.applyConstraints({ advanced: [{ torch: SC.torch }] }).catch(function () {});
+  };
+  document.addEventListener('visibilitychange', function () { if (document.hidden && SC.src) scanReply({ cancel: true }); });
 </script>
 </body>
 </html>
